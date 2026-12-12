@@ -1,0 +1,91 @@
+name: build-iso
+on:
+  workflow_dispatch:
+jobs:
+  iso:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      MIRROR: https://mirrors.edge.kernel.org/linuxmint/stable/22.3
+      ISO: linuxmint-22.3-cinnamon-64bit.iso
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache
+          sudo apt-get update
+          sudo apt-get install -y squashfs-tools xorriso
+          df -h /
+
+      - name: Download and verify Linux Mint
+        run: |
+          test -f well-roxx-creation-installer.sh || { echo "Upload well-roxx-creation-installer.sh to the repo root"; exit 1; }
+          curl -fL --retry 3 -O "$MIRROR/$ISO"
+          curl -fL --retry 3 -O "$MIRROR/sha256sum.txt"
+          grep "$ISO" sha256sum.txt | sha256sum -c -
+
+      - name: Unpack ISO
+        run: |
+          mkdir iso
+          xorriso -osirrox on -indev "$ISO" -extract /casper/filesystem.squashfs iso/fs.squashfs -extract /md5sum.txt iso/md5sum.txt
+          sudo unsquashfs -d root iso/fs.squashfs
+          rm iso/fs.squashfs
+
+      - name: Customize
+        run: |
+          sudo cp well-roxx-creation-installer.sh root/tmp/wr.sh
+          sudo mv root/etc/resolv.conf resolv.orig
+          sudo cp /etc/resolv.conf root/etc/resolv.conf
+          for d in dev dev/pts proc sys run; do sudo mount --bind /$d root/$d; done
+          printf '#!/bin/sh\nexit 101\n' | sudo tee root/usr/sbin/policy-rc.d >/dev/null
+          sudo chmod +x root/usr/sbin/policy-rc.d
+          cat > custom.sh <<'CHROOT'
+          set -eo pipefail
+          export DEBIAN_FRONTEND=noninteractive HOME=/root LC_ALL=C
+          apt-get update
+          KVER=$(ls /lib/modules | sort -V | tail -1)
+          apt-get install -y "linux-headers-$KVER"
+          bash /tmp/wr.sh
+          REMOVE=$(dpkg-query -W -f='${Package}\n' | grep -E '^(libreoffice|thunderbird|snapd$|aisleriot|gnome-mahjongg|gnome-mines|gnome-sudoku)' || true)
+          if [ -n "$REMOVE" ]; then apt-get purge -y $REMOVE; fi
+          apt-get autoremove -y
+          update-initramfs -u -k "$KVER"
+          dpkg-query -W > /tmp/manifest
+          apt-get clean
+          CHROOT
+          sudo cp custom.sh root/tmp/custom.sh
+          sudo chroot root bash /tmp/custom.sh
+
+      - name: Repack ISO
+        run: |
+          KVER=$(ls root/lib/modules | sort -V | tail -1)
+          for d in run sys proc dev/pts dev; do sudo umount -l root/$d; done
+          sudo cp root/tmp/manifest iso/filesystem.manifest
+          sudo cp "root/boot/initrd.img-$KVER" iso/initrd.lz
+          sudo cp "root/boot/vmlinuz-$KVER" iso/vmlinuz
+          sudo rm -rf root/usr/sbin/policy-rc.d root/tmp/* root/var/lib/apt/lists/*
+          sudo rm root/etc/resolv.conf && sudo mv resolv.orig root/etc/resolv.conf
+          sudo truncate -s 0 root/etc/machine-id
+          sudo du -sx --block-size=1 root | cut -f1 > iso/filesystem.size
+          sudo mksquashfs root iso/filesystem.squashfs -comp xz -b 1M -noappend
+          sudo rm -rf root
+          sudo chown -R "$USER" iso
+          chmod -R u+w iso
+          MAPS=()
+          for f in filesystem.squashfs filesystem.size filesystem.manifest initrd.lz vmlinuz; do
+            sum=$(md5sum "iso/$f" | cut -d' ' -f1)
+            sed -i "s|^[0-9a-f]*  ./casper/$f\$|$sum  ./casper/$f|" iso/md5sum.txt
+            MAPS+=(-map "iso/$f" "/casper/$f")
+          done
+          mkdir out
+          xorriso -indev "$ISO" -outdev out/well-roxx-creation.iso -boot_image any replay "${MAPS[@]}" -map iso/md5sum.txt /md5sum.txt
+          rm "$ISO"
+          cd out && sha256sum well-roxx-creation.iso > SHA256.txt && ls -lh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: well-roxx-creation-iso
+          path: out/
+          compression-level: 0
+          retention-days: 7
